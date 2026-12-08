@@ -1,15 +1,15 @@
 package com.acertainbookstore.business;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Map.Entry;
 import java.util.Random;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Collectors;
 
 import com.acertainbookstore.interfaces.BookStore;
@@ -18,9 +18,10 @@ import com.acertainbookstore.utils.BookStoreConstants;
 import com.acertainbookstore.utils.BookStoreException;
 import com.acertainbookstore.utils.BookStoreUtility;
 
-/** {@link TwoLevelLockingConcurrentCertainBookStore} implements the {@link BookStore} and
- * {@link StockManager} functionalities.
- * 
+/**
+ * {@link TwoLevelLockingConcurrentCertainBookStore} implements the {@link BookStore} and
+ * {@link StockManager} functionalities using two-level read-write locking.
+ *
  * @see BookStore
  * @see StockManager
  */
@@ -29,14 +30,35 @@ public class TwoLevelLockingConcurrentCertainBookStore implements BookStore, Sto
 	/** The mapping of books from ISBN to {@link BookStoreBook}. */
 	private Map<Integer, BookStoreBook> bookMap = null;
 
+	/** Top-level lock simulating intention locks (exclusive for structural inserts/deletes, shared otherwise). */
+	private final ReentrantReadWriteLock catalogLock = new ReentrantReadWriteLock();
+
+	/** Bottom-level per-ISBN read-write locks. */
+	private final Map<Integer, ReentrantReadWriteLock> itemLocks = new ConcurrentHashMap<>();
+
 	/**
-	 * Instantiates a new {@link CertainBookStore}.
+	 * Instantiates a new {@link TwoLevelLockingConcurrentCertainBookStore}.
 	 */
 	public TwoLevelLockingConcurrentCertainBookStore() {
-		// Constructors are not synchronized
 		bookMap = new HashMap<>();
 	}
-	
+
+	private ReentrantReadWriteLock getItemLock(int isbn) {
+		return itemLocks.computeIfAbsent(isbn, k -> new ReentrantReadWriteLock());
+	}
+
+	private void unlockAllRead(List<ReentrantReadWriteLock> locks) {
+		for (int i = locks.size() - 1; i >= 0; i--) {
+			locks.get(i).readLock().unlock();
+		}
+	}
+
+	private void unlockAllWrite(List<ReentrantReadWriteLock> locks) {
+		for (int i = locks.size() - 1; i >= 0; i--) {
+			locks.get(i).writeLock().unlock();
+		}
+	}
+
 	private void validate(StockBook book) throws BookStoreException {
 		int isbn = book.getISBN();
 		String bookTitle = book.getTitle();
@@ -44,338 +66,402 @@ public class TwoLevelLockingConcurrentCertainBookStore implements BookStore, Sto
 		int noCopies = book.getNumCopies();
 		float bookPrice = book.getPrice();
 
-		if (BookStoreUtility.isInvalidISBN(isbn)) { // Check if the book has valid ISBN
+		if (BookStoreUtility.isInvalidISBN(isbn)) {
 			throw new BookStoreException(BookStoreConstants.ISBN + isbn + BookStoreConstants.INVALID);
 		}
 
-		if (BookStoreUtility.isEmpty(bookTitle)) { // Check if the book has valid title
+		if (BookStoreUtility.isEmpty(bookTitle)) {
 			throw new BookStoreException(BookStoreConstants.BOOK + book.toString() + BookStoreConstants.INVALID);
 		}
 
-		if (BookStoreUtility.isEmpty(bookAuthor)) { // Check if the book has valid author
+		if (BookStoreUtility.isEmpty(bookAuthor)) {
 			throw new BookStoreException(BookStoreConstants.BOOK + book.toString() + BookStoreConstants.INVALID);
 		}
 
-		if (BookStoreUtility.isInvalidNoCopies(noCopies)) { // Check if the book has at least one copy
+		if (BookStoreUtility.isInvalidNoCopies(noCopies)) {
 			throw new BookStoreException(BookStoreConstants.BOOK + book.toString() + BookStoreConstants.INVALID);
 		}
 
-		if (bookPrice < 0.0) { // Check if the price of the book is valid
+		if (bookPrice < 0.0) {
 			throw new BookStoreException(BookStoreConstants.BOOK + book.toString() + BookStoreConstants.INVALID);
 		}
 
-		if (bookMap.containsKey(isbn)) {// Check if the book is not in stock
+		if (bookMap.containsKey(isbn)) {
 			throw new BookStoreException(BookStoreConstants.ISBN + isbn + BookStoreConstants.DUPLICATED);
 		}
-	}	
-	
+	}
+
 	private void validate(BookCopy bookCopy) throws BookStoreException {
 		int isbn = bookCopy.getISBN();
 		int numCopies = bookCopy.getNumCopies();
 
-		validateISBNInStock(isbn); // Check if the book has valid ISBN and in stock
+		validateISBNInStock(isbn);
 
-		if (BookStoreUtility.isInvalidNoCopies(numCopies)) { // Check if the number of the book copy is larger than zero
+		if (BookStoreUtility.isInvalidNoCopies(numCopies)) {
 			throw new BookStoreException(BookStoreConstants.NUM_COPIES + numCopies + BookStoreConstants.INVALID);
 		}
 	}
-	
+
 	private void validate(BookEditorPick editorPickArg) throws BookStoreException {
 		int isbn = editorPickArg.getISBN();
-		validateISBNInStock(isbn); // Check if the book has valid ISBN and in stock
+		validateISBNInStock(isbn);
 	}
-	
+
 	private void validateISBNInStock(Integer ISBN) throws BookStoreException {
-		if (BookStoreUtility.isInvalidISBN(ISBN)) { // Check if the book has valid ISBN
+		if (BookStoreUtility.isInvalidISBN(ISBN)) {
 			throw new BookStoreException(BookStoreConstants.ISBN + ISBN + BookStoreConstants.INVALID);
 		}
-		if (!bookMap.containsKey(ISBN)) {// Check if the book is in stock
+		if (!bookMap.containsKey(ISBN)) {
 			throw new BookStoreException(BookStoreConstants.ISBN + ISBN + BookStoreConstants.NOT_AVAILABLE);
 		}
 	}
 
-	/*
-	 * (non-Javadoc)
-	 * 
-	 * @see
-	 * com.acertainbookstore.interfaces.StockManager#addBooks(java.util.Set)
-	 */
+	@Override
 	public void addBooks(Set<StockBook> bookSet) throws BookStoreException {
 		if (bookSet == null) {
 			throw new BookStoreException(BookStoreConstants.NULL_INPUT);
 		}
 
-		// Check if all are there
-		for (StockBook book : bookSet) {
-			validate(book);
-		}
+		catalogLock.writeLock().lock();
+		try {
+			Set<Integer> seenISBNs = new HashSet<>();
+			for (StockBook book : bookSet) {
+				if (book == null) {
+					throw new BookStoreException(BookStoreConstants.NULL_INPUT);
+				}
+				validate(book);
+				if (!seenISBNs.add(book.getISBN())) {
+					throw new BookStoreException(BookStoreConstants.ISBN + book.getISBN() + BookStoreConstants.DUPLICATED);
+				}
+			}
 
-		for (StockBook book : bookSet) {
-			int isbn = book.getISBN();
-			bookMap.put(isbn, new BookStoreBook(book));
+			for (StockBook book : bookSet) {
+				int isbn = book.getISBN();
+				itemLocks.putIfAbsent(isbn, new ReentrantReadWriteLock());
+				bookMap.put(isbn, new BookStoreBook(book));
+			}
+		} finally {
+			catalogLock.writeLock().unlock();
 		}
 	}
 
-	/*
-	 * (non-Javadoc)
-	 * 
-	 * @see
-	 * com.acertainbookstore.interfaces.StockManager#addCopies(java.util.Set)
-	 */
+	@Override
 	public void addCopies(Set<BookCopy> bookCopiesSet) throws BookStoreException {
-		int isbn;
-		int numCopies;
-
 		if (bookCopiesSet == null) {
 			throw new BookStoreException(BookStoreConstants.NULL_INPUT);
 		}
 
+		TreeSet<Integer> sortedISBNs = new TreeSet<>();
 		for (BookCopy bookCopy : bookCopiesSet) {
-			validate(bookCopy);
+			if (bookCopy == null) {
+				throw new BookStoreException(BookStoreConstants.NULL_INPUT);
+			}
+			sortedISBNs.add(bookCopy.getISBN());
 		}
 
-		BookStoreBook book;
+		catalogLock.readLock().lock();
+		List<ReentrantReadWriteLock> acquiredLocks = new ArrayList<>(sortedISBNs.size());
+		try {
+			for (int isbn : sortedISBNs) {
+				validateISBNInStock(isbn);
+				ReentrantReadWriteLock lock = getItemLock(isbn);
+				lock.writeLock().lock();
+				acquiredLocks.add(lock);
+			}
 
-		// Update the number of copies
-		for (BookCopy bookCopy : bookCopiesSet) {
-			isbn = bookCopy.getISBN();
-			numCopies = bookCopy.getNumCopies();
-			book = bookMap.get(isbn);
-			book.addCopies(numCopies);
+			for (BookCopy bookCopy : bookCopiesSet) {
+				validate(bookCopy);
+			}
+
+			for (BookCopy bookCopy : bookCopiesSet) {
+				BookStoreBook book = bookMap.get(bookCopy.getISBN());
+				book.addCopies(bookCopy.getNumCopies());
+			}
+		} finally {
+			unlockAllWrite(acquiredLocks);
+			catalogLock.readLock().unlock();
 		}
 	}
 
-	/*
-	 * (non-Javadoc)
-	 * 
-	 * @see com.acertainbookstore.interfaces.StockManager#getBooks()
-	 */
+	@Override
 	public List<StockBook> getBooks() {
-		Collection<BookStoreBook> bookMapValues = bookMap.values();
+		catalogLock.readLock().lock();
+		List<ReentrantReadWriteLock> acquiredLocks = new ArrayList<>();
+		try {
+			TreeSet<Integer> sortedISBNs = new TreeSet<>(bookMap.keySet());
+			List<StockBook> result = new ArrayList<>(sortedISBNs.size());
 
-		return bookMapValues.stream()
-				.map(book -> book.immutableStockBook())
-				.collect(Collectors.toList());
+			for (int isbn : sortedISBNs) {
+				ReentrantReadWriteLock lock = getItemLock(isbn);
+				lock.readLock().lock();
+				acquiredLocks.add(lock);
+			}
+
+			for (int isbn : sortedISBNs) {
+				result.add(bookMap.get(isbn).immutableStockBook());
+			}
+			return result;
+		} finally {
+			unlockAllRead(acquiredLocks);
+			catalogLock.readLock().unlock();
+		}
 	}
 
-	/*
-	 * (non-Javadoc)
-	 * 
-	 * @see
-	 * com.acertainbookstore.interfaces.StockManager#updateEditorPicks(java.util
-	 * .Set)
-	 */
+	@Override
 	public void updateEditorPicks(Set<BookEditorPick> editorPicks) throws BookStoreException {
-		// Check that all ISBNs that we add/remove are there first.
 		if (editorPicks == null) {
 			throw new BookStoreException(BookStoreConstants.NULL_INPUT);
 		}
 
-		int isbnValue;
-
-		for (BookEditorPick editorPickArg : editorPicks) {
-			validate(editorPickArg);
+		TreeSet<Integer> sortedISBNs = new TreeSet<>();
+		for (BookEditorPick pick : editorPicks) {
+			if (pick == null) {
+				throw new BookStoreException(BookStoreConstants.NULL_INPUT);
+			}
+			sortedISBNs.add(pick.getISBN());
 		}
 
-		for (BookEditorPick editorPickArg : editorPicks) {
-			bookMap.get(editorPickArg.getISBN()).setEditorPick(editorPickArg.isEditorPick());
+		catalogLock.readLock().lock();
+		List<ReentrantReadWriteLock> acquiredLocks = new ArrayList<>(sortedISBNs.size());
+		try {
+			for (int isbn : sortedISBNs) {
+				validateISBNInStock(isbn);
+				ReentrantReadWriteLock lock = getItemLock(isbn);
+				lock.writeLock().lock();
+				acquiredLocks.add(lock);
+			}
+
+			for (BookEditorPick editorPickArg : editorPicks) {
+				validate(editorPickArg);
+			}
+
+			for (BookEditorPick editorPickArg : editorPicks) {
+				bookMap.get(editorPickArg.getISBN()).setEditorPick(editorPickArg.isEditorPick());
+			}
+		} finally {
+			unlockAllWrite(acquiredLocks);
+			catalogLock.readLock().unlock();
 		}
 	}
 
-	/*
-	 * (non-Javadoc)
-	 * 
-	 * @see com.acertainbookstore.interfaces.BookStore#buyBooks(java.util.Set)
-	 */
+	@Override
 	public void buyBooks(Set<BookCopy> bookCopiesToBuy) throws BookStoreException {
 		if (bookCopiesToBuy == null) {
 			throw new BookStoreException(BookStoreConstants.NULL_INPUT);
 		}
 
-		// Check that all ISBNs that we buy are there first.
-		int isbn;
-		BookStoreBook book;
-		Boolean saleMiss = false;
-
-		Map<Integer, Integer> salesMisses = new HashMap<>();
-
-		for (BookCopy bookCopyToBuy : bookCopiesToBuy) {
-			isbn = bookCopyToBuy.getISBN();
-
-			validate(bookCopyToBuy);
-
-			book = bookMap.get(isbn);
-
-			if (!book.areCopiesInStore(bookCopyToBuy.getNumCopies())) {
-				// If we cannot sell the copies of the book, it is a miss.
-				salesMisses.put(isbn, bookCopyToBuy.getNumCopies() - book.getNumCopies());
-				saleMiss = true;
+		TreeSet<Integer> sortedISBNs = new TreeSet<>();
+		for (BookCopy bookCopy : bookCopiesToBuy) {
+			if (bookCopy == null) {
+				throw new BookStoreException(BookStoreConstants.NULL_INPUT);
 			}
+			sortedISBNs.add(bookCopy.getISBN());
 		}
 
-		// We throw exception now since we want to see how many books in the
-		// order incurred misses which is used by books in demand
-		if (saleMiss) {
-			for (Map.Entry<Integer, Integer> saleMissEntry : salesMisses.entrySet()) {
-				book = bookMap.get(saleMissEntry.getKey());
-				book.addSaleMiss(saleMissEntry.getValue());
+		catalogLock.readLock().lock();
+		List<ReentrantReadWriteLock> acquiredLocks = new ArrayList<>(sortedISBNs.size());
+		try {
+			for (int isbn : sortedISBNs) {
+				validateISBNInStock(isbn);
+				ReentrantReadWriteLock lock = getItemLock(isbn);
+				lock.writeLock().lock();
+				acquiredLocks.add(lock);
 			}
-			throw new BookStoreException(BookStoreConstants.BOOK + BookStoreConstants.NOT_AVAILABLE);
-		}
 
-		// Then make the purchase.
-		for (BookCopy bookCopyToBuy : bookCopiesToBuy) {
-			book = bookMap.get(bookCopyToBuy.getISBN());
-			book.buyCopies(bookCopyToBuy.getNumCopies());
+			boolean saleMiss = false;
+			Map<Integer, Integer> salesMisses = new HashMap<>();
+
+			for (BookCopy bookCopyToBuy : bookCopiesToBuy) {
+				int isbn = bookCopyToBuy.getISBN();
+				validate(bookCopyToBuy);
+
+				BookStoreBook book = bookMap.get(isbn);
+				if (!book.areCopiesInStore(bookCopyToBuy.getNumCopies())) {
+					salesMisses.put(isbn, bookCopyToBuy.getNumCopies() - book.getNumCopies());
+					saleMiss = true;
+				}
+			}
+
+			if (saleMiss) {
+				for (Map.Entry<Integer, Integer> saleMissEntry : salesMisses.entrySet()) {
+					BookStoreBook book = bookMap.get(saleMissEntry.getKey());
+					book.addSaleMiss(saleMissEntry.getValue());
+				}
+				throw new BookStoreException(BookStoreConstants.BOOK + BookStoreConstants.NOT_AVAILABLE);
+			}
+
+			for (BookCopy bookCopyToBuy : bookCopiesToBuy) {
+				BookStoreBook book = bookMap.get(bookCopyToBuy.getISBN());
+				book.buyCopies(bookCopyToBuy.getNumCopies());
+			}
+		} finally {
+			unlockAllWrite(acquiredLocks);
+			catalogLock.readLock().unlock();
 		}
 	}
 
-	/*
-	 * (non-Javadoc)
-	 * 
-	 * @see
-	 * com.acertainbookstore.interfaces.StockManager#getBooksByISBN(java.util.
-	 * Set)
-	 */
+	@Override
 	public List<StockBook> getBooksByISBN(Set<Integer> isbnSet) throws BookStoreException {
 		if (isbnSet == null) {
 			throw new BookStoreException(BookStoreConstants.NULL_INPUT);
 		}
 
-		for (Integer ISBN : isbnSet) {
-			validateISBNInStock(ISBN);
+		TreeSet<Integer> sortedISBNs = new TreeSet<>();
+		for (Integer isbn : isbnSet) {
+			if (isbn == null) {
+				throw new BookStoreException(BookStoreConstants.NULL_INPUT);
+			}
+			sortedISBNs.add(isbn);
 		}
 
-		return isbnSet.stream()
-				.map(isbn -> bookMap.get(isbn).immutableStockBook())
-				.collect(Collectors.toList());
+		catalogLock.readLock().lock();
+		List<ReentrantReadWriteLock> acquiredLocks = new ArrayList<>(sortedISBNs.size());
+		try {
+			for (int isbn : sortedISBNs) {
+				validateISBNInStock(isbn);
+				ReentrantReadWriteLock lock = getItemLock(isbn);
+				lock.readLock().lock();
+				acquiredLocks.add(lock);
+			}
+
+			return isbnSet.stream()
+					.map(isbn -> bookMap.get(isbn).immutableStockBook())
+					.collect(Collectors.toList());
+		} finally {
+			unlockAllRead(acquiredLocks);
+			catalogLock.readLock().unlock();
+		}
 	}
 
-	/*
-	 * (non-Javadoc)
-	 * 
-	 * @see com.acertainbookstore.interfaces.BookStore#getBooks(java.util.Set)
-	 */
+	@Override
 	public List<Book> getBooks(Set<Integer> isbnSet) throws BookStoreException {
 		if (isbnSet == null) {
 			throw new BookStoreException(BookStoreConstants.NULL_INPUT);
 		}
 
-		// Check that all ISBNs that we rate are there to start with.
-		for (Integer ISBN : isbnSet) {
-			validateISBNInStock(ISBN);
+		TreeSet<Integer> sortedISBNs = new TreeSet<>();
+		for (Integer isbn : isbnSet) {
+			if (isbn == null) {
+				throw new BookStoreException(BookStoreConstants.NULL_INPUT);
+			}
+			sortedISBNs.add(isbn);
 		}
 
-		return isbnSet.stream()
-				.map(isbn -> bookMap.get(isbn).immutableBook())
-				.collect(Collectors.toList());
+		catalogLock.readLock().lock();
+		List<ReentrantReadWriteLock> acquiredLocks = new ArrayList<>(sortedISBNs.size());
+		try {
+			for (int isbn : sortedISBNs) {
+				validateISBNInStock(isbn);
+				ReentrantReadWriteLock lock = getItemLock(isbn);
+				lock.readLock().lock();
+				acquiredLocks.add(lock);
+			}
+
+			return isbnSet.stream()
+					.map(isbn -> bookMap.get(isbn).immutableBook())
+					.collect(Collectors.toList());
+		} finally {
+			unlockAllRead(acquiredLocks);
+			catalogLock.readLock().unlock();
+		}
 	}
 
-	/*
-	 * (non-Javadoc)
-	 * 
-	 * @see com.acertainbookstore.interfaces.BookStore#getEditorPicks(int)
-	 */
+	@Override
 	public List<Book> getEditorPicks(int numBooks) throws BookStoreException {
 		if (numBooks < 0) {
 			throw new BookStoreException("numBooks = " + numBooks + ", but it must be positive");
 		}
 
-		List<BookStoreBook> listAllEditorPicks = bookMap.entrySet().stream()
-				.map(pair -> pair.getValue())
-				.filter(book -> book.isEditorPick())
-				.collect(Collectors.toList());
-
-		// Find numBooks random indices of books that will be picked.
-		Random rand = new Random();
-		Set<Integer> tobePicked = new HashSet<>();
-		int rangePicks = listAllEditorPicks.size();
-
-		if (rangePicks <= numBooks) {
-
-			// We need to add all books.
-			for (int i = 0; i < listAllEditorPicks.size(); i++) {
-				tobePicked.add(i);
+		catalogLock.readLock().lock();
+		List<ReentrantReadWriteLock> acquiredLocks = new ArrayList<>();
+		try {
+			TreeSet<Integer> sortedISBNs = new TreeSet<>(bookMap.keySet());
+			for (int isbn : sortedISBNs) {
+				ReentrantReadWriteLock lock = getItemLock(isbn);
+				lock.readLock().lock();
+				acquiredLocks.add(lock);
 			}
-		} else {
 
-			// We need to pick randomly the books that need to be returned.
-			int randNum;
+			List<BookStoreBook> listAllEditorPicks = sortedISBNs.stream()
+					.map(isbn -> bookMap.get(isbn))
+					.filter(BookStoreBook::isEditorPick)
+					.collect(Collectors.toList());
 
-			while (tobePicked.size() < numBooks) {
-				randNum = rand.nextInt(rangePicks);
-				tobePicked.add(randNum);
+			Random rand = new Random();
+			Set<Integer> tobePicked = new HashSet<>();
+			int rangePicks = listAllEditorPicks.size();
+
+			if (rangePicks <= numBooks) {
+				for (int i = 0; i < listAllEditorPicks.size(); i++) {
+					tobePicked.add(i);
+				}
+			} else {
+				while (tobePicked.size() < numBooks) {
+					tobePicked.add(rand.nextInt(rangePicks));
+				}
 			}
+
+			return tobePicked.stream()
+					.map(index -> listAllEditorPicks.get(index).immutableBook())
+					.collect(Collectors.toList());
+		} finally {
+			unlockAllRead(acquiredLocks);
+			catalogLock.readLock().unlock();
 		}
-
-		// Return all the books by the randomly chosen indices.
-		return tobePicked.stream()
-				.map(index -> listAllEditorPicks.get(index).immutableBook())
-				.collect(Collectors.toList());
 	}
 
-	/*
-	 * (non-Javadoc)
-	 * 
-	 * @see com.acertainbookstore.interfaces.BookStore#getTopRatedBooks(int)
-	 */
 	@Override
 	public List<Book> getTopRatedBooks(int numBooks) throws BookStoreException {
 		throw new BookStoreException();
 	}
 
-	/*
-	 * (non-Javadoc)
-	 * 
-	 * @see com.acertainbookstore.interfaces.StockManager#getBooksInDemand()
-	 */
 	@Override
 	public List<StockBook> getBooksInDemand() throws BookStoreException {
 		throw new BookStoreException();
 	}
 
-	/*
-	 * (non-Javadoc)
-	 * 
-	 * @see com.acertainbookstore.interfaces.BookStore#rateBooks(java.util.Set)
-	 */
 	@Override
 	public void rateBooks(Set<BookRating> bookRating) throws BookStoreException {
 		throw new BookStoreException();
 	}
 
-	/*
-	 * (non-Javadoc)
-	 * 
-	 * @see com.acertainbookstore.interfaces.StockManager#removeAllBooks()
-	 */
+	@Override
 	public void removeAllBooks() throws BookStoreException {
-		bookMap.clear();
+		catalogLock.writeLock().lock();
+		try {
+			bookMap.clear();
+			itemLocks.clear();
+		} finally {
+			catalogLock.writeLock().unlock();
+		}
 	}
 
-	/*
-	 * (non-Javadoc)
-	 * 
-	 * @see
-	 * com.acertainbookstore.interfaces.StockManager#removeBooks(java.util.Set)
-	 */
+	@Override
 	public void removeBooks(Set<Integer> isbnSet) throws BookStoreException {
 		if (isbnSet == null) {
 			throw new BookStoreException(BookStoreConstants.NULL_INPUT);
 		}
 
-		for (Integer ISBN : isbnSet) {
-			if (BookStoreUtility.isInvalidISBN(ISBN)) {
-				throw new BookStoreException(BookStoreConstants.ISBN + ISBN + BookStoreConstants.INVALID);
+		catalogLock.writeLock().lock();
+		try {
+			for (Integer ISBN : isbnSet) {
+				if (ISBN == null) {
+					throw new BookStoreException(BookStoreConstants.NULL_INPUT);
+				}
+				if (BookStoreUtility.isInvalidISBN(ISBN)) {
+					throw new BookStoreException(BookStoreConstants.ISBN + ISBN + BookStoreConstants.INVALID);
+				}
+				if (!bookMap.containsKey(ISBN)) {
+					throw new BookStoreException(BookStoreConstants.ISBN + ISBN + BookStoreConstants.NOT_AVAILABLE);
+				}
 			}
 
-			if (!bookMap.containsKey(ISBN)) {
-				throw new BookStoreException(BookStoreConstants.ISBN + ISBN + BookStoreConstants.NOT_AVAILABLE);
+			for (int isbn : isbnSet) {
+				bookMap.remove(isbn);
+				itemLocks.remove(isbn);
 			}
-		}
-
-		for (int isbn : isbnSet) {
-			bookMap.remove(isbn);
+		} finally {
+			catalogLock.writeLock().unlock();
 		}
 	}
 }
